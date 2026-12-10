@@ -2,7 +2,6 @@
 #pragma once
 
 #include "bit_extractor.h"
-#include "intx/intx.hpp"
 #include <array>
 #include <cmath>
 #include <utility>
@@ -17,6 +16,10 @@ public:
 	static const int FAST = 5;
 	static const int ALL = 9;
 	static constexpr unsigned CELLAREA = (CELLSIZE+2)*(CELLSIZE+2);
+
+	// 10 bits at a time, for CELLSIZE=8.
+	// turns out using 10 uint16_ts is faster than 2 uint64_ts (uint128)
+	using bit_rows = std::array<uint16_t, CELLSIZE+2>;
 
 	// out from the center.
 	// 4 == center.
@@ -57,52 +60,30 @@ public:
 	};
 
 public:
-	ahash_result(const intx::uint128& bits, unsigned mode=ALL)
-		: _bits(bits)
-		, _mode(mode)
+	ahash_result(const bit_rows& bits, unsigned mode=ALL)
+		: _mode(mode)
+		, _results{}
 	{
 		if (mode == ALL)
-			_results = extract_all();
+		{
+			for (unsigned pos = 0; pos < 9; ++pos)
+				_results[pos] = extract_bits(bits, pos%3, pos/3);
+		}
 		else
-			_results = extract_fast();
+		{
+			for (unsigned pos : {1, 3, 4, 5, 7})
+				_results[pos] = extract_bits(bits, pos%3, pos/3);
+		}
 	}
 
-	std::array<uint64_t, 9> extract_all() const
+	static uint64_t extract_bits(const bit_rows& bits, unsigned x, unsigned y)
 	{
-		bit_extractor<intx::uint128, CELLAREA, CELLSIZE> be(_bits);
-		return {
-			// top row -- top left bit is the start bit (0). bottom right is end bit.
-			be.extract_tuple( be.pattern(0) ), // left
-			be.extract_tuple( be.pattern(1) ),
-			be.extract_tuple( be.pattern(2) ), // right
-			// middle row
-			be.extract_tuple( be.pattern(3) ),
-			be.extract_tuple( be.pattern(4) ),
-			be.extract_tuple( be.pattern(5) ),
-			// bottom row
-			be.extract_tuple( be.pattern(6) ),
-			be.extract_tuple( be.pattern(7) ),
-			be.extract_tuple( be.pattern(8) )
-		};
-	}
-
-	std::array<uint64_t, 9> extract_fast() const
-	{
-		bit_extractor<intx::uint128, CELLAREA, CELLSIZE> be(_bits);
-		// skip the corners
-		return {
-			0,
-			be.extract_tuple( be.pattern(1) ),
-			0,
-			// middle row
-			be.extract_tuple( be.pattern(3) ),
-			be.extract_tuple( be.pattern(4) ),
-			be.extract_tuple( be.pattern(5) ),
-			// bottom row
-			0,
-			be.extract_tuple( be.pattern(7) ),
-			0
-		};
+		// x> = [0, 2]. y => [0, 2]
+		constexpr uint64_t mask = (1 << CELLSIZE) - 1;
+		uint64_t res = 0;
+		for (unsigned r = 0; r < CELLSIZE; ++r)
+			res = (res << CELLSIZE) | ((bits[y+r] >> (2-x)) & mask);
+		return res;
 	}
 
 	iterator begin() const
@@ -126,7 +107,6 @@ public:
 	}
 
 protected:
-	intx::uint128 _bits;
 	int _mode;
 	std::array<uint64_t, 9> _results;
 };

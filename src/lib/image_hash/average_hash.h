@@ -7,7 +7,6 @@
 #include "cimb_translator/Cell.h"
 #include "util/compiler_constants.h"
 
-#include "intx/intx.hpp"
 #include <opencv2/opencv.hpp>
 
 #include <array>
@@ -49,14 +48,18 @@ namespace image_hash
 		if (threshold == 0)
 			threshold = Cell(gray).mean_grayscale();
 
-		intx::uint128 res(0);
-		int bitpos = gray.cols*gray.rows - 1; // 8*8 - 1
+		typename ahash_result<CELLSIZE>::bit_rows res{};
 		for (int i = 0; i < gray.rows; ++i)
 		{
 			const uchar* p = gray.ptr<uchar>(i);
-			for (int j = 0; j < gray.cols; ++j, --bitpos)
-				res |= intx::uint128(p[j] > threshold) << bitpos;
+			for (int j = 0; j < gray.cols; ++j)
+			{
+				// leading 0s for unused bits
+				uint16_t temp = static_cast<uint16_t>(1u << (gray.cols - 1 - j));
+				res[i] |= (p[j] > threshold)? temp : 0;
+			}
 		}
+
 		return ahash_result<CELLSIZE>(res, mode);
 	}
 
@@ -64,13 +67,9 @@ namespace image_hash
 	CIMBAR_ALWAYS_INLINE inline ahash_result<CELLSIZE> fuzzy_ahash(const bitmatrix& img, unsigned mode=ahash_result<CELLSIZE>::ALL)
 	{
 		const unsigned readlen = CELLSIZE+2;
-		intx::uint128 res(0);
-		int bitpos = readlen*readlen - readlen; // 7*7 - 7 ..
-		for (unsigned i = 0; i < readlen; ++i, bitpos-=readlen)
-		{
-			intx::uint128 r = img.get(0, i, readlen);
-			res |= r << bitpos;
-		}
+		typename ahash_result<CELLSIZE>::bit_rows res;
+		for (unsigned i = 0; i < readlen; ++i)
+			res[i] = img.get(0, i, readlen);
 		return ahash_result<CELLSIZE>(res, mode);
 	}
 }

@@ -106,6 +106,17 @@ public:
 		int currentByte = index/8;
 		int currentBit = index%8;
 
+		// hot path. This happesn to be what average_hash uses
+		if (length < 16 and currentByte+2 <_buffer.size())
+		{
+			uint32_t temp = (
+					(uint32_t(uint8_t(_buffer[currentByte])) << 16) |
+					(uint32_t(uint8_t(_buffer[currentByte+1])) << 8)
+			);
+			return (temp >> (24 - currentBit - length)) & ((1U << length) - 1);
+		}
+
+		// "slow" path
 		UINT res = 0;
 		while (length > 0)
 		{
