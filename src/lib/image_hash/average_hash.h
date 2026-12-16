@@ -2,7 +2,6 @@
 #pragma once
 
 #include "ahash_result.h"
-#include "bit_extractor.h"
 #include "bit_file/bitmatrix.h"
 #include "cimb_translator/Cell.h"
 #include "util/compiler_constants.h"

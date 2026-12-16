@@ -5,7 +5,6 @@ project(image_hash_test)
 set (SOURCES
 	test.cpp
 	averageHashTest.cpp
-	bitExtractorTest.cpp
 	fuzzyAhashTest.cpp
 )
 
