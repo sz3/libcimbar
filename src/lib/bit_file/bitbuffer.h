@@ -111,7 +111,8 @@ public:
 		{
 			uint32_t temp = (
 					(uint32_t(uint8_t(_buffer[currentByte])) << 16) |
-					(uint32_t(uint8_t(_buffer[currentByte+1])) << 8)
+					(uint32_t(uint8_t(_buffer[currentByte+1])) << 8) |
+					uint8_t(_buffer[currentByte+2])
 			);
 			return (temp >> (24 - currentBit - length)) & ((1U << length) - 1);
 		}
