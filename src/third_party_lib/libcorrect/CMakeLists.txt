@@ -1,5 +1,31 @@
 cmake_minimum_required(VERSION 3.10)
 project(Correct C)
+
+option(USE_RUST_LIBCORRECT "Link against Rust libcorrect (offlineartisan/libcorrect) instead of vendored C sources" OFF)
+set(LIBCORRECT_RUST_LIB "" CACHE FILEPATH "Path to Rust libcorrect library (libcorrect.a or libcorrect.so)")
+
+if(USE_RUST_LIBCORRECT)
+  if(NOT LIBCORRECT_RUST_LIB)
+    find_library(LIBCORRECT_RUST_LIB NAMES libcorrect.a correct
+      HINTS "${CMAKE_SOURCE_DIR}/../libcorrect-rust/lib"
+            "${CMAKE_SOURCE_DIR}/../libcorrect/rust/target/release")
+  endif()
+  if(NOT LIBCORRECT_RUST_LIB OR NOT EXISTS "${LIBCORRECT_RUST_LIB}")
+    message(FATAL_ERROR "USE_RUST_LIBCORRECT=ON requires LIBCORRECT_RUST_LIB to point to libcorrect.a or libcorrect.so")
+  endif()
+  add_custom_target(correct-h ALL COMMAND ${CMAKE_COMMAND} -E copy ${PROJECT_SOURCE_DIR}/include/correct.h ${PROJECT_BINARY_DIR}/include/correct.h)
+  add_library(correct_static UNKNOWN IMPORTED GLOBAL)
+  set_target_properties(correct_static PROPERTIES
+    IMPORTED_LOCATION "${LIBCORRECT_RUST_LIB}"
+    INTERFACE_INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/include"
+  )
+  if(UNIX AND NOT APPLE)
+    set_property(TARGET correct_static APPEND PROPERTY INTERFACE_LINK_LIBRARIES dl pthread m)
+  endif()
+  message(STATUS "libcorrect: using Rust implementation (${LIBCORRECT_RUST_LIB})")
+  return()
+endif()
+
 include(CheckLibraryExists)
 include(CheckIncludeFiles)
 include(CheckCSourceCompiles)
