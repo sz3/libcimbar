@@ -1,30 +1,49 @@
 #include "correct/reed-solomon/encode.h"
 
 // calculate all syndromes of the received polynomial at the roots of the generator
-// because we're evaluating at the roots of the generator, and because the transmitted
-//   polynomial was made to be a product of the generator, we know that the transmitted
-//   polynomial is 0 at these roots
-// any nonzero syndromes we find here are the values of the error polynomial evaluated
-//   at these roots, so these values give us a window into the error polynomial. if
-//   these syndromes are all zero, then we can conclude the error polynomial is also
-//   zero. if they're nonzero, then we know our message received an error in transit.
+// using Horner's rule directly on the big-endian encoded bytes (skipping any
+// virtual zero padding on shortened blocks).
 // returns true if syndromes are all zero
-static bool reed_solomon_find_syndromes(field_t field, polynomial_t msgpoly, field_logarithm_t **generator_root_exp,
+static bool reed_solomon_find_syndromes(const uint8_t *encoded, size_t encoded_length,
+                                        const field_element_t *generator_root_mul,
                                         field_element_t *syndromes, size_t min_distance) {
-    bool all_zero = true;
-    memset(syndromes, 0, min_distance * sizeof(field_element_t));
-    for (unsigned int i = 0; i < min_distance; i++) {
-        // profiling reveals that this function takes about 50% of the cpu time of
-        // decoding. so, in order to speed it up a little, we precompute and save
-        // the successive powers of the roots of the generator, which are
-        // located in generator_root_exp
-        field_element_t eval = polynomial_eval_lut(field, msgpoly, generator_root_exp[i]);
-        if (eval) {
-            all_zero = false;
+    field_element_t nonzero = 0;
+    size_t i = 0;
+    for (; i + 8 <= min_distance; i += 8) {
+        const field_element_t *m = generator_root_mul + i * 256;
+        field_element_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        field_element_t s4 = 0, s5 = 0, s6 = 0, s7 = 0;
+        for (size_t j = 0; j < encoded_length; j++) {
+            field_element_t e = encoded[j];
+            s0 = m[s0] ^ e;
+            s1 = m[256 + s1] ^ e;
+            s2 = m[512 + s2] ^ e;
+            s3 = m[768 + s3] ^ e;
+            s4 = m[1024 + s4] ^ e;
+            s5 = m[1280 + s5] ^ e;
+            s6 = m[1536 + s6] ^ e;
+            s7 = m[1792 + s7] ^ e;
         }
-        syndromes[i] = eval;
+        syndromes[i + 0] = s0;
+        syndromes[i + 1] = s1;
+        syndromes[i + 2] = s2;
+        syndromes[i + 3] = s3;
+        syndromes[i + 4] = s4;
+        syndromes[i + 5] = s5;
+        syndromes[i + 6] = s6;
+        syndromes[i + 7] = s7;
+        nonzero |= s0 | s1 | s2 | s3 | s4 | s5 | s6 | s7;
     }
-    return all_zero;
+    for (; i < min_distance; i++) {
+        const field_element_t *m = generator_root_mul + i * 256;
+        field_element_t s0 = 0;
+        for (size_t j = 0; j < encoded_length; j++) {
+            s0 = m[s0] ^ encoded[j];
+        }
+        syndromes[i] = s0;
+        nonzero |= s0;
+    }
+    return nonzero == 0;
 }
 
 // Berlekamp-Massey algorithm to find LFSR that describes syndromes
@@ -119,29 +138,91 @@ static unsigned int reed_solomon_find_error_locator(correct_reed_solomon *rs, si
 
 // find the roots of the error locator polynomial
 // Chien search
-bool reed_solomon_factorize_error_locator(field_t field, unsigned int num_skip, polynomial_t locator_log, field_element_t *roots,
-                                          field_logarithm_t **element_exp) {
-    // normally it'd be tricky to find all the roots
-    // but, the finite field is awfully finite...
-    // just brute force search across every field element
+static bool reed_solomon_factorize_error_locator(field_t field, unsigned int num_skip,
+                                                 polynomial_t locator, field_element_t *roots) {
+    unsigned int order = locator.order;
+    if (order == 0) {
+        return locator.coeff[0] != 0;
+    }
+
     unsigned int root = num_skip;
-    memset(roots + num_skip, 0, (locator_log.order) * sizeof(field_element_t));
-    for (field_operation_t i = 0; i < 256; i++) {
-        // we make two optimizations here to help this search go faster
-        // a) we have precomputed the first successive powers of every single element
-        //   in the field. we need at most n powers, where n is the largest possible
-        //   degree of the error locator
-        // b) we have precomputed the error locator polynomial in log form, which
-        //   helps reduce some lookups that would be done here
-        if (!polynomial_eval_log_lut(field, locator_log, element_exp[i])) {
-            roots[root] = (field_element_t)i;
-            root++;
+    unsigned int target = order + num_skip;
+    memset(roots + num_skip, 0, order * sizeof(field_element_t));
+
+    unsigned int nnz = 0;
+    field_logarithm_t deg[256];
+    field_logarithm_t cur_exp[256];
+    for (unsigned int k = 1; k <= order; k++) {
+        field_element_t c = locator.coeff[k];
+        if (c != 0) {
+            field_logarithm_t lg = field.log[c];
+            deg[nnz] = (field_logarithm_t)k;
+            cur_exp[nnz] = (lg == 255) ? 0 : lg;
+            nnz++;
         }
     }
-    // this is where we find out if we are have too many errors to recover from
-    // berlekamp-massey may have built an error locator that has 0 discrepancy
-    // on the syndromes but doesn't have enough roots
-    return root == locator_log.order + num_skip;
+
+    field_element_t c0 = locator.coeff[0];
+    if (c0 == 0) {
+        roots[root++] = 0;
+        if (root == target) {
+            return true;
+        }
+    }
+
+    const field_element_t *exp_tbl = field.exp;
+    unsigned int m = 0;
+    for (; m + 4 <= 255; m += 4) {
+        field_element_t a0 = c0, a1 = c0, a2 = c0, a3 = c0;
+        for (unsigned int j = 0; j < nnz; j++) {
+            unsigned int d = deg[j];
+            unsigned int e = cur_exp[j];
+            a0 ^= exp_tbl[e];
+            e += d;
+            if (e >= 255) e -= 255;
+            a1 ^= exp_tbl[e];
+            e += d;
+            if (e >= 255) e -= 255;
+            a2 ^= exp_tbl[e];
+            e += d;
+            if (e >= 255) e -= 255;
+            a3 ^= exp_tbl[e];
+            e += d;
+            if (e >= 255) e -= 255;
+            cur_exp[j] = (field_logarithm_t)e;
+        }
+        if (a0 == 0) {
+            roots[root++] = exp_tbl[m];
+            if (root == target) return true;
+        }
+        if (a1 == 0) {
+            roots[root++] = exp_tbl[m + 1];
+            if (root == target) return true;
+        }
+        if (a2 == 0) {
+            roots[root++] = exp_tbl[m + 2];
+            if (root == target) return true;
+        }
+        if (a3 == 0) {
+            roots[root++] = exp_tbl[m + 3];
+            if (root == target) return true;
+        }
+    }
+    for (; m < 255; m++) {
+        field_element_t acc = c0;
+        for (unsigned int j = 0; j < nnz; j++) {
+            unsigned int e = cur_exp[j];
+            acc ^= exp_tbl[e];
+            e += deg[j];
+            if (e >= 255) e -= 255;
+            cur_exp[j] = (field_logarithm_t)e;
+        }
+        if (acc == 0) {
+            roots[root++] = exp_tbl[m];
+            if (root == target) return true;
+        }
+    }
+    return root == target;
 }
 
 // use error locator and syndromes to find the error evaluator polynomial
@@ -187,37 +268,25 @@ void reed_solomon_find_error_values(correct_reed_solomon *rs) {
         if (rs->error_roots[i] == 0) {
             continue;
         }
-        rs->error_vals[i] = field_mul(
-            rs->field, field_pow(rs->field, rs->error_roots[i], rs->first_consecutive_root - 1),
-            field_div(
-                rs->field, polynomial_eval_lut(rs->field, rs->error_evaluator, rs->element_exp[rs->error_roots[i]]),
-                polynomial_eval_lut(rs->field, rs->error_locator_derivative, rs->element_exp[rs->error_roots[i]])));
+        field_element_t val = field_div(
+            rs->field, polynomial_eval_lut(rs->field, rs->error_evaluator, rs->element_exp[rs->error_roots[i]]),
+            polynomial_eval_lut(rs->field, rs->error_locator_derivative, rs->element_exp[rs->error_roots[i]]));
+        if (rs->first_consecutive_root != 1) {
+            val = field_mul(rs->field, field_pow(rs->field, rs->error_roots[i], rs->first_consecutive_root - 1), val);
+        }
+        rs->error_vals[i] = val;
     }
 }
 
-void reed_solomon_find_error_locations(field_t field, field_logarithm_t generator_root_gap,
-                                       field_element_t *error_roots, field_logarithm_t *error_locations,
-                                       unsigned int num_errors, unsigned int num_skip) {
+static void reed_solomon_find_error_locations(const field_logarithm_t *root_to_location,
+                                              const field_element_t *error_roots,
+                                              field_logarithm_t *error_locations,
+                                              unsigned int num_errors) {
     for (unsigned int i = 0; i < num_errors; i++) {
-        // the error roots are the reciprocals of the error locations, so div 1 by them
-
-        // we do mod 255 here because the log table aliases at index 1
-        // the log of 1 is both 0 and 255 (alpha^255 = alpha^0 = 1)
-        // for most uses it makes sense to have log(1) = 255, but in this case
-        // we're interested in a byte index, and the 255th index is not even valid
-        // just wrap it back to 0
-
         if (error_roots[i] == 0) {
             continue;
         }
-
-        field_operation_t loc = field_div(field, 1, error_roots[i]);
-        for (field_operation_t j = 0; j < 256; j++) {
-            if (field_pow(field, j, generator_root_gap) == loc) {
-                error_locations[i] = field.log[j];
-                break;
-            }
-        }
+        error_locations[i] = root_to_location[error_roots[i]];
     }
 }
 
@@ -259,11 +328,11 @@ static void reed_solomon_find_modified_syndromes(correct_reed_solomon *rs, field
 void correct_reed_solomon_decoder_create(correct_reed_solomon *rs) {
     rs->has_init_decode = true;
     rs->syndromes = calloc(rs->min_distance, sizeof(field_element_t));
+    rs->syndrome_copy = calloc(rs->min_distance, sizeof(field_element_t));
     rs->modified_syndromes = calloc(2 * rs->min_distance, sizeof(field_element_t));
-    rs->received_polynomial = polynomial_create(rs->block_length - 1);
     rs->error_locator = polynomial_create(rs->min_distance);
-    rs->error_locator_log = polynomial_create(rs->min_distance);
     rs->erasure_locator = polynomial_create(rs->min_distance);
+    rs->combined_locator = polynomial_create(rs->min_distance);
     rs->error_roots = calloc(2 * rs->min_distance, sizeof(field_element_t));
     rs->error_vals = malloc(rs->min_distance * sizeof(field_element_t));
     rs->error_locations = malloc(rs->min_distance * sizeof(field_logarithm_t));
@@ -272,20 +341,31 @@ void correct_reed_solomon_decoder_create(correct_reed_solomon *rs) {
     rs->error_evaluator = polynomial_create(rs->min_distance - 1);
     rs->error_locator_derivative = polynomial_create(rs->min_distance - 1);
 
-    // calculate and store the first block_length powers of every generator root
-    // we would have to do this work in order to calculate the syndromes
-    // if we save it, we can prevent the need to recalculate it on subsequent calls
-    // total memory usage is min_distance * block_length bytes e.g. 32 * 255 ~= 8k
-    rs->generator_root_exp = malloc(rs->min_distance * sizeof(field_logarithm_t *));
+    // precompute multiplication table for each generator root (Horner syndrome evaluation)
+    // total memory usage is min_distance * 256 bytes e.g. 32 * 256 = 8k
+    rs->generator_root_mul = malloc(rs->min_distance * 256 * sizeof(field_element_t));
     for (unsigned int i = 0; i < rs->min_distance; i++) {
-        rs->generator_root_exp[i] = malloc(rs->block_length * sizeof(field_logarithm_t));
-        polynomial_build_exp_lut(rs->field, rs->generator_roots[i], rs->block_length - 1, rs->generator_root_exp[i]);
+        field_element_t root = rs->generator_roots[i];
+        field_element_t *row = rs->generator_root_mul + (size_t)i * 256;
+        for (unsigned int x = 0; x < 256; x++) {
+            row[x] = field_mul(rs->field, (field_element_t)x, root);
+        }
+    }
+
+    // precompute O(1) root -> error location map
+    memset(rs->root_to_location, 0, sizeof(rs->root_to_location));
+    for (field_operation_t root = 1; root < 256; root++) {
+        field_operation_t loc = field_div(rs->field, 1, (field_element_t)root);
+        for (field_operation_t j = 0; j < 256; j++) {
+            if (field_pow(rs->field, (field_element_t)j, rs->generator_root_gap) == loc) {
+                rs->root_to_location[root] = rs->field.log[j];
+                break;
+            }
+        }
     }
 
     // calculate and store the first min_distance powers of every element in the field
-    // we would have to do this for chien search anyway, and its size is only 256 * min_distance bytes
-    // for min_distance = 32 this is 8k of memory, a pittance for the speedup we receive in exchange
-    // we also get to reuse this work during error value calculation
+    // used during Forney error value calculation
     rs->element_exp = malloc(256 * sizeof(field_logarithm_t *));
     for (field_operation_t i = 0; i < 256; i++) {
         rs->element_exp[i] = malloc(rs->min_distance * sizeof(field_logarithm_t));
@@ -296,84 +376,66 @@ void correct_reed_solomon_decoder_create(correct_reed_solomon *rs) {
     rs->init_from_roots_scratch[1] = polynomial_create(rs->min_distance);
 }
 
+static void reed_solomon_apply_corrections(const uint8_t *encoded, size_t encoded_length,
+                                           size_t msg_length, uint8_t *msg,
+                                           const field_logarithm_t *error_locations,
+                                           const field_element_t *error_vals,
+                                           unsigned int num_errors) {
+    if (msg != encoded) {
+        memmove(msg, encoded, msg_length);
+    }
+    for (unsigned int i = 0; i < num_errors; i++) {
+        size_t loc = error_locations[i];
+        if (loc < encoded_length) {
+            size_t pos = encoded_length - 1 - loc;
+            if (pos < msg_length) {
+                msg[pos] ^= error_vals[i];
+            }
+        }
+    }
+}
+
 ssize_t correct_reed_solomon_decode(correct_reed_solomon *rs, const uint8_t *encoded, size_t encoded_length,
                                     uint8_t *msg) {
-    if (encoded_length > rs->block_length) {
+    if (encoded_length > rs->block_length || encoded_length < rs->min_distance) {
         return -1;
     }
 
     // the message is the non-remainder part
     size_t msg_length = encoded_length - rs->min_distance;
-    // if they handed us a nonfull block, we'll write in 0s
-    size_t pad_length = rs->block_length - encoded_length;
 
     if (!rs->has_init_decode) {
         // initialize rs for decoding
         correct_reed_solomon_decoder_create(rs);
     }
 
-    // we need to copy to our local buffer
-    // the buffer we're given has the coordinates in the wrong direction
-    // e.g. byte 0 corresponds to the 254th order coefficient
-    // so we're going to flip and then write padding
-    // the final copied buffer will look like
-    // | rem (rs->min_distance) | msg (msg_length) | pad (pad_length) |
-
-    for (unsigned int i = 0; i < encoded_length; i++) {
-        rs->received_polynomial.coeff[i] = encoded[encoded_length - (i + 1)];
-    }
-
-    // fill the pad_length with 0s
-    for (unsigned int i = 0; i < pad_length; i++) {
-        rs->received_polynomial.coeff[i + encoded_length] = 0;
-    }
-
-
-    bool all_zero = reed_solomon_find_syndromes(rs->field, rs->received_polynomial, rs->generator_root_exp,
+    bool all_zero = reed_solomon_find_syndromes(encoded, encoded_length, rs->generator_root_mul,
                                                 rs->syndromes, rs->min_distance);
 
     if (all_zero) {
         // syndromes were all zero, so there was no error in the message
-        // copy to msg and we are done
-        for (unsigned int i = 0; i < msg_length; i++) {
-            msg[i] = rs->received_polynomial.coeff[encoded_length - (i + 1)];
+        if (msg != encoded) {
+            memmove(msg, encoded, msg_length);
         }
         return msg_length;
     }
 
     unsigned int order = reed_solomon_find_error_locator(rs, 0);
-    // XXX fix this vvvv
     rs->error_locator.order = order;
 
-    for (unsigned int i = 0; i <= rs->error_locator.order; i++) {
-        // this is a little strange since the coeffs are logs, not elements
-        // also, we'll be storing log(0) = 0 for any 0 coeffs in the error locator
-        // that would seem bad but we'll just be using this in chien search, and we'll skip all 0 coeffs
-        // (you might point out that log(1) also = 0, which would seem to alias. however, that's ok,
-        //   because log(1) = 255 as well, and in fact that's how it's represented in our log table)
-        rs->error_locator_log.coeff[i] = rs->field.log[rs->error_locator.coeff[i]];
-    }
-    rs->error_locator_log.order = rs->error_locator.order;
-
-    if (!reed_solomon_factorize_error_locator(rs->field, 0, rs->error_locator_log, rs->error_roots, rs->element_exp)) {
+    if (!reed_solomon_factorize_error_locator(rs->field, 0, rs->error_locator, rs->error_roots)) {
         // roots couldn't be found, so there were too many errors to deal with
         // RS has failed for this message
         return -1;
     }
 
-    reed_solomon_find_error_locations(rs->field, rs->generator_root_gap, rs->error_roots, rs->error_locations,
-                                      rs->error_locator.order, 0);
+    reed_solomon_find_error_locations(rs->root_to_location, rs->error_roots, rs->error_locations,
+                                      rs->error_locator.order);
 
     reed_solomon_find_error_values(rs);
 
-    for (unsigned int i = 0; i < rs->error_locator.order; i++) {
-        rs->received_polynomial.coeff[rs->error_locations[i]] =
-            field_sub(rs->field, rs->received_polynomial.coeff[rs->error_locations[i]], rs->error_vals[i]);
-    }
-
-    for (unsigned int i = 0; i < msg_length; i++) {
-        msg[i] = rs->received_polynomial.coeff[encoded_length - (i + 1)];
-    }
+    reed_solomon_apply_corrections(encoded, encoded_length, msg_length, msg,
+                                   rs->error_locations, rs->error_vals, rs->error_locator.order);
 
     return msg_length;
 }
@@ -385,7 +447,7 @@ ssize_t correct_reed_solomon_decode_with_erasures(correct_reed_solomon *rs, cons
         return correct_reed_solomon_decode(rs, encoded, encoded_length, msg);
     }
 
-    if (encoded_length > rs->block_length) {
+    if (encoded_length > rs->block_length || encoded_length < rs->min_distance) {
         return -1;
     }
 
@@ -395,7 +457,6 @@ ssize_t correct_reed_solomon_decode_with_erasures(correct_reed_solomon *rs, cons
 
     // the message is the non-remainder part
     size_t msg_length = encoded_length - rs->min_distance;
-    // if they handed us a nonfull block, we'll write in 0s
     size_t pad_length = rs->block_length - encoded_length;
 
     if (!rs->has_init_decode) {
@@ -403,106 +464,61 @@ ssize_t correct_reed_solomon_decode_with_erasures(correct_reed_solomon *rs, cons
         correct_reed_solomon_decoder_create(rs);
     }
 
-    // we need to copy to our local buffer
-    // the buffer we're given has the coordinates in the wrong direction
-    // e.g. byte 0 corresponds to the 254th order coefficient
-    // so we're going to flip and then write padding
-    // the final copied buffer will look like
-    // | rem (rs->min_distance) | msg (msg_length) | pad (pad_length) |
-
-    for (unsigned int i = 0; i < encoded_length; i++) {
-        rs->received_polynomial.coeff[i] = encoded[encoded_length - (i + 1)];
-    }
-
-    // fill the pad_length with 0s
-    for (unsigned int i = 0; i < pad_length; i++) {
-        rs->received_polynomial.coeff[i + encoded_length] = 0;
-    }
-
-    for (unsigned int i = 0; i < erasure_length; i++) {
-        // remap the coordinates of the erasures
-        rs->error_locations[i] = rs->block_length - (erasure_locations[i] + pad_length + 1);
-    }
-
-    reed_solomon_find_error_roots_from_locations(rs->field, rs->generator_root_gap, rs->error_locations,
-                                                 rs->error_roots, erasure_length);
-
-    rs->erasure_locator =
-        reed_solomon_find_error_locator_from_roots(rs->field, erasure_length, rs->error_roots, rs->erasure_locator, rs->init_from_roots_scratch);
-
-    bool all_zero = reed_solomon_find_syndromes(rs->field, rs->received_polynomial, rs->generator_root_exp,
+    bool all_zero = reed_solomon_find_syndromes(encoded, encoded_length, rs->generator_root_mul,
                                                 rs->syndromes, rs->min_distance);
 
     if (all_zero) {
         // syndromes were all zero, so there was no error in the message
-        // copy to msg and we are done
-        for (unsigned int i = 0; i < msg_length; i++) {
-            msg[i] = rs->received_polynomial.coeff[encoded_length - (i + 1)];
+        if (msg != encoded) {
+            memmove(msg, encoded, msg_length);
         }
         return msg_length;
     }
 
+    for (unsigned int i = 0; i < erasure_length; i++) {
+        // remap the coordinates of the erasures
+        rs->error_locations[i] = (field_logarithm_t)(rs->block_length - (erasure_locations[i] + pad_length + 1));
+    }
+
+    reed_solomon_find_error_roots_from_locations(rs->field, rs->generator_root_gap, rs->error_locations,
+                                                 rs->error_roots, (unsigned int)erasure_length);
+
+    rs->erasure_locator =
+        reed_solomon_find_error_locator_from_roots(rs->field, (unsigned int)erasure_length, rs->error_roots, rs->erasure_locator, rs->init_from_roots_scratch);
+
     reed_solomon_find_modified_syndromes(rs, rs->syndromes, rs->erasure_locator, rs->modified_syndromes);
 
-    field_element_t *syndrome_copy = malloc(rs->min_distance * sizeof(field_element_t));
-    memcpy(syndrome_copy, rs->syndromes, rs->min_distance * sizeof(field_element_t));
+    memcpy(rs->syndrome_copy, rs->syndromes, rs->min_distance * sizeof(field_element_t));
 
-    for (unsigned int i = erasure_length; i < rs->min_distance; i++) {
+    for (unsigned int i = (unsigned int)erasure_length; i < rs->min_distance; i++) {
         rs->syndromes[i - erasure_length] = rs->modified_syndromes[i];
     }
 
     unsigned int order = reed_solomon_find_error_locator(rs, erasure_length);
-    // XXX fix this vvvv
     rs->error_locator.order = order;
 
-    for (unsigned int i = 0; i <= rs->error_locator.order; i++) {
-        // this is a little strange since the coeffs are logs, not elements
-        // also, we'll be storing log(0) = 0 for any 0 coeffs in the error locator
-        // that would seem bad but we'll just be using this in chien search, and we'll skip all 0 coeffs
-        // (you might point out that log(1) also = 0, which would seem to alias. however, that's ok,
-        //   because log(1) = 255 as well, and in fact that's how it's represented in our log table)
-        rs->error_locator_log.coeff[i] = rs->field.log[rs->error_locator.coeff[i]];
-    }
-    rs->error_locator_log.order = rs->error_locator.order;
-
-    /*
-    for (unsigned int i = 0; i < erasure_length; i++) {
-        rs->error_roots[i] = field_div(rs->field, 1, rs->error_roots[i]);
-    }
-    */
-
-    if (!reed_solomon_factorize_error_locator(rs->field, erasure_length, rs->error_locator_log, rs->error_roots, rs->element_exp)) {
+    if (!reed_solomon_factorize_error_locator(rs->field, (unsigned int)erasure_length, rs->error_locator, rs->error_roots)) {
         // roots couldn't be found, so there were too many errors to deal with
         // RS has failed for this message
-        free(syndrome_copy);
         return -1;
     }
 
-    polynomial_t temp_poly = polynomial_create(rs->error_locator.order + erasure_length);
-    polynomial_mul(rs->field, rs->erasure_locator, rs->error_locator, temp_poly);
+    rs->combined_locator.order = rs->error_locator.order + (unsigned int)erasure_length;
+    polynomial_mul(rs->field, rs->erasure_locator, rs->error_locator, rs->combined_locator);
     polynomial_t placeholder_poly = rs->error_locator;
-    rs->error_locator = temp_poly;
+    rs->error_locator = rs->combined_locator;
 
-    reed_solomon_find_error_locations(rs->field, rs->generator_root_gap, rs->error_roots, rs->error_locations,
-                                      rs->error_locator.order, erasure_length);
+    reed_solomon_find_error_locations(rs->root_to_location, rs->error_roots, rs->error_locations,
+                                      rs->error_locator.order);
 
-    memcpy(rs->syndromes, syndrome_copy, rs->min_distance * sizeof(field_element_t));
+    memcpy(rs->syndromes, rs->syndrome_copy, rs->min_distance * sizeof(field_element_t));
 
     reed_solomon_find_error_values(rs);
 
-    for (unsigned int i = 0; i < rs->error_locator.order; i++) {
-        rs->received_polynomial.coeff[rs->error_locations[i]] =
-            field_sub(rs->field, rs->received_polynomial.coeff[rs->error_locations[i]], rs->error_vals[i]);
-    }
+    reed_solomon_apply_corrections(encoded, encoded_length, msg_length, msg,
+                                   rs->error_locations, rs->error_vals, rs->error_locator.order);
 
     rs->error_locator = placeholder_poly;
-
-    for (unsigned int i = 0; i < msg_length; i++) {
-        msg[i] = rs->received_polynomial.coeff[encoded_length - (i + 1)];
-    }
-
-    polynomial_destroy(temp_poly);
-    free(syndrome_copy);
 
     return msg_length;
 }

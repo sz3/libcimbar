@@ -18,6 +18,7 @@ struct correct_convolutional {
     bool has_init_decode;
     distance_t *distances;
     pair_lookup_t pair_lookup;
+    distance_t *branch_masks;
     soft_measurement_t soft_measurement;
     history_buffer *history_buffer;
     error_buffer_t *errors;
