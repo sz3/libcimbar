@@ -5,30 +5,26 @@ ssize_t correct_reed_solomon_encode(correct_reed_solomon *rs, const uint8_t *msg
         return -1;
     }
 
-    size_t pad_length = rs->message_length - msg_length;
-    for (unsigned int i = 0; i < msg_length; i++) {
-        // message goes from high order to low order but libcorrect polynomials go low to high
-        // so we reverse on the way in and on the way out
-        // we'd have to do a copy anyway so this reversal should be free
-        rs->encoded_polynomial.coeff[rs->encoded_polynomial.order - (i + pad_length)] = msg[i];
+    size_t d = rs->min_distance;
+    field_element_t parity[256];
+    memset(parity, 0, d);
+
+    if (d > 0) {
+        const field_element_t *mul_table = rs->generator_mul_table;
+        for (size_t i = 0; i < msg_length; i++) {
+            field_element_t fb = msg[i] ^ parity[0];
+            const field_element_t *row = mul_table + (size_t)fb * d;
+            for (size_t k = 0; k + 1 < d; k++) {
+                parity[k] = parity[k + 1] ^ row[k];
+            }
+            parity[d - 1] = row[d - 1];
+        }
     }
 
-    // 0-fill the rest of the coefficients -- this length will always be > 0
-    // because the order of this poly is block_length and the msg_length <= message_length
-    // e.g. 255 and 223
-    memset(rs->encoded_polynomial.coeff + (rs->encoded_polynomial.order + 1 - pad_length), 0, pad_length);
-    memset(rs->encoded_polynomial.coeff, 0, (rs->encoded_polynomial.order + 1 - rs->message_length));
-
-    polynomial_mod(rs->field, rs->encoded_polynomial, rs->generator, rs->encoded_remainder);
-
-    // now return byte order to highest order to lowest order
-    for (unsigned int i = 0; i < msg_length; i++) {
-        encoded[i] = rs->encoded_polynomial.coeff[rs->encoded_polynomial.order - (i + pad_length)];
+    if (encoded != msg) {
+        memmove(encoded, msg, msg_length);
     }
-
-    for (unsigned int i = 0; i < rs->min_distance; i++) {
-        encoded[msg_length + i] = rs->encoded_remainder.coeff[rs->min_distance - (i + 1)];
-    }
+    memcpy(encoded + msg_length, parity, d);
 
     return rs->block_length;
 }

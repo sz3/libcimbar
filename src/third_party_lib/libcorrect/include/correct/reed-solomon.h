@@ -43,17 +43,18 @@ struct correct_reed_solomon {
 
     polynomial_t generator;
     field_element_t *generator_roots;
-    field_logarithm_t **generator_root_exp;
+    field_element_t *generator_root_mul;
+    field_logarithm_t root_to_location[256];
 
     polynomial_t encoded_polynomial;
     polynomial_t encoded_remainder;
 
     field_element_t *syndromes;
+    field_element_t *syndrome_copy;
     field_element_t *modified_syndromes;
-    polynomial_t received_polynomial;
     polynomial_t error_locator;
-    polynomial_t error_locator_log;
     polynomial_t erasure_locator;
+    polynomial_t combined_locator;
     field_element_t *error_roots;
     field_element_t *error_vals;
     field_logarithm_t *error_locations;
@@ -72,5 +73,6 @@ struct correct_reed_solomon {
     polynomial_t init_from_roots_scratch[2];
     bool has_init_decode;
 
+    field_element_t *generator_mul_table;
 };
 #endif

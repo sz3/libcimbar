@@ -1,5 +1,11 @@
 #include "correct/convolutional/convolutional.h"
 
+#ifdef _MSC_VER
+#define CORRECT_RESTRICT __restrict
+#else
+#define CORRECT_RESTRICT restrict
+#endif
+
 void conv_decode_print_iter(correct_convolutional *conv, unsigned int iter,
                             unsigned int winner_index) {
     if (iter < 2220) {
@@ -57,19 +63,170 @@ void convolutional_decode_warmup(correct_convolutional *conv, unsigned int sets,
     }
 }
 
+static void viterbi_butterfly_r2(const distance_t *CORRECT_RESTRICT read_errors,
+                                 distance_t *CORRECT_RESTRICT write_errors,
+                                 uint8_t *CORRECT_RESTRICT history,
+                                 const distance_t *CORRECT_RESTRICT m0,
+                                 const distance_t *CORRECT_RESTRICT m1,
+                                 shift_register_t highbase,
+                                 distance_t base_d, distance_t delta0,
+                                 distance_t delta1, distance_t total_d) {
+    for (shift_register_t base = 0; base < highbase; base++) {
+        distance_t lp = read_errors[base];
+        distance_t hp = read_errors[highbase + base];
+        distance_t d0 = (distance_t)(base_d + (delta0 & m0[base]) + (delta1 & m1[base]));
+        distance_t d1 = (distance_t)(total_d - d0);
+
+        distance_t le0 = (distance_t)(lp + d0);
+        distance_t he0 = (distance_t)(hp + d1);
+        write_errors[2 * base] = (le0 <= he0) ? le0 : he0;
+        history[2 * base] = (uint8_t)(le0 > he0);
+
+        distance_t le1 = (distance_t)(lp + d1);
+        distance_t he1 = (distance_t)(hp + d0);
+        write_errors[2 * base + 1] = (le1 <= he1) ? le1 : he1;
+        history[2 * base + 1] = (uint8_t)(le1 > he1);
+    }
+}
+
+static void viterbi_butterfly_r3(const distance_t *CORRECT_RESTRICT read_errors,
+                                 distance_t *CORRECT_RESTRICT write_errors,
+                                 uint8_t *CORRECT_RESTRICT history,
+                                 const distance_t *CORRECT_RESTRICT m0,
+                                 const distance_t *CORRECT_RESTRICT m1,
+                                 const distance_t *CORRECT_RESTRICT m2,
+                                 shift_register_t highbase,
+                                 distance_t base_d, distance_t delta0,
+                                 distance_t delta1, distance_t delta2,
+                                 distance_t total_d) {
+    for (shift_register_t base = 0; base < highbase; base++) {
+        distance_t lp = read_errors[base];
+        distance_t hp = read_errors[highbase + base];
+        distance_t d0 = (distance_t)(base_d + (delta0 & m0[base]) +
+                                     (delta1 & m1[base]) + (delta2 & m2[base]));
+        distance_t d1 = (distance_t)(total_d - d0);
+
+        distance_t le0 = (distance_t)(lp + d0);
+        distance_t he0 = (distance_t)(hp + d1);
+        write_errors[2 * base] = (le0 <= he0) ? le0 : he0;
+        history[2 * base] = (uint8_t)(le0 > he0);
+
+        distance_t le1 = (distance_t)(lp + d1);
+        distance_t he1 = (distance_t)(hp + d0);
+        write_errors[2 * base + 1] = (le1 <= he1) ? le1 : he1;
+        history[2 * base + 1] = (uint8_t)(le1 > he1);
+    }
+}
+
 void convolutional_decode_inner(correct_convolutional *conv, unsigned int sets,
                                 const uint8_t *soft) {
     shift_register_t highbit = 1 << (conv->order - 1);
+    shift_register_t highbase = highbit >> 1;
+
+    if (conv->branch_masks &&
+        (!soft || conv->soft_measurement == CORRECT_SOFT_LINEAR)) {
+        size_t rate = conv->rate;
+        distance_t total_d = soft ? (distance_t)(rate * soft_max) : (distance_t)rate;
+        const distance_t *masks = conv->branch_masks;
+        history_buffer *hist_buf = conv->history_buffer;
+        unsigned int hist_index = hist_buf->index;
+        unsigned int hist_cap = hist_buf->cap;
+        unsigned int hist_len = hist_buf->len;
+        unsigned int hist_rn_int = hist_buf->renormalize_interval;
+        unsigned int hist_rn_cnt = hist_buf->renormalize_counter;
+        error_buffer_t *err_buf = conv->errors;
+        unsigned int err_idx = err_buf->index;
+        bit_reader_t *reader = conv->bit_reader;
+        static const uint8_t rev2[4] = {0, 2, 1, 3};
+
+        for (unsigned int i = conv->order - 1; i < (sets - conv->order + 1); i++) {
+            const distance_t *read_errors = err_buf->read_errors;
+            distance_t *write_errors = err_buf->write_errors;
+            uint8_t *history = hist_buf->history[hist_index];
+
+            if (rate == 2) {
+                distance_t a0, a1, delta0, delta1;
+                if (soft) {
+                    const uint8_t *s = soft + (size_t)i * 2;
+                    a0 = s[0];
+                    a1 = s[1];
+                    delta0 = (distance_t)((soft_max - a0) - a0);
+                    delta1 = (distance_t)((soft_max - a1) - a1);
+                } else {
+                    if (reader->current_byte_len == 0) {
+                        reader->byte_index++;
+                        reader->current_byte = reader->bytes[reader->byte_index];
+                        reader->current_byte_len = 8;
+                    }
+                    reader->current_byte_len -= 2;
+                    unsigned int out = rev2[(reader->current_byte >> reader->current_byte_len) & 3];
+                    a0 = out & 1;
+                    a1 = (out >> 1) & 1;
+                    delta0 = (distance_t)((1 - a0) - a0);
+                    delta1 = (distance_t)((1 - a1) - a1);
+                }
+                viterbi_butterfly_r2(read_errors, write_errors, history,
+                                     masks, masks + highbase, highbase,
+                                     (distance_t)(a0 + a1), delta0, delta1, total_d);
+            } else {
+                distance_t a0, a1, a2, delta0, delta1, delta2;
+                if (soft) {
+                    const uint8_t *s = soft + (size_t)i * 3;
+                    a0 = s[0];
+                    a1 = s[1];
+                    a2 = s[2];
+                    delta0 = (distance_t)((soft_max - a0) - a0);
+                    delta1 = (distance_t)((soft_max - a1) - a1);
+                    delta2 = (distance_t)((soft_max - a2) - a2);
+                } else {
+                    unsigned int out = bit_reader_read(reader, 3);
+                    a0 = out & 1;
+                    a1 = (out >> 1) & 1;
+                    a2 = (out >> 2) & 1;
+                    delta0 = (distance_t)((1 - a0) - a0);
+                    delta1 = (distance_t)((1 - a1) - a1);
+                    delta2 = (distance_t)((1 - a2) - a2);
+                }
+                viterbi_butterfly_r3(read_errors, write_errors, history,
+                                     masks, masks + highbase, masks + 2 * highbase, highbase,
+                                     (distance_t)(a0 + a1 + a2), delta0, delta1, delta2, total_d);
+            }
+
+            if (hist_len == hist_cap - 1 || hist_rn_cnt == hist_rn_int - 1) {
+                hist_buf->len = hist_len;
+                hist_buf->index = hist_index;
+                hist_buf->renormalize_counter = hist_rn_cnt;
+                history_buffer_process(hist_buf, write_errors, conv->bit_writer);
+                hist_len = hist_buf->len;
+                hist_index = hist_buf->index;
+                hist_rn_cnt = hist_buf->renormalize_counter;
+            } else {
+                hist_len++;
+                hist_index++;
+                if (hist_index == hist_cap) {
+                    hist_index = 0;
+                }
+                hist_rn_cnt++;
+            }
+
+            err_buf->read_errors = err_buf->errors[err_idx];
+            err_idx ^= 1;
+            err_buf->write_errors = err_buf->errors[err_idx];
+        }
+        hist_buf->len = hist_len;
+        hist_buf->index = hist_index;
+        hist_buf->renormalize_counter = hist_rn_cnt;
+        err_buf->index = err_idx;
+        return;
+    }
+
     for (unsigned int i = conv->order - 1; i < (sets - conv->order + 1); i++) {
         distance_t *distances = conv->distances;
         // lasterrors are the aggregate bit errors for the states of shiftregister for the previous
         // time slice
         if (soft) {
             if (conv->soft_measurement == CORRECT_SOFT_LINEAR) {
-                for (unsigned int j = 0; j < 1 << (conv->rate); j++) {
-                    distances[j] =
-                        metric_soft_distance_linear(j, soft + i * conv->rate, conv->rate);
-                }
+                metric_fill_soft_distances_linear(soft + i * conv->rate, conv->rate, distances);
             } else {
                 for (unsigned int j = 0; j < 1 << (conv->rate); j++) {
                     distances[j] =
@@ -78,8 +235,8 @@ void convolutional_decode_inner(correct_convolutional *conv, unsigned int sets,
             }
         } else {
             unsigned int out = bit_reader_read(conv->bit_reader, conv->rate);
-            for (unsigned int i = 0; i < 1 << (conv->rate); i++) {
-                distances[i] = metric_distance(i, out);
+            for (unsigned int j = 0; j < 1 << (conv->rate); j++) {
+                distances[j] = metric_distance(j, out);
             }
         }
         pair_lookup_t pair_lookup = conv->pair_lookup;
@@ -114,7 +271,6 @@ void convolutional_decode_inner(correct_convolutional *conv, unsigned int sets,
         // these two share a successor because the oldest high order bit will be shifted out, and
         // the other bits will be present in the successor
         //
-        shift_register_t highbase = highbit >> 1;
         for (shift_register_t low = 0, high = highbit, base = 0; high < num_iter;
              low += 8, high += 8, base += 4) {
             // shifted-right ancestors
@@ -252,6 +408,25 @@ void _convolutional_decode_init(correct_convolutional *conv, unsigned int min_tr
 
     conv->distances = calloc(1 << (conv->rate), sizeof(distance_t));
     conv->pair_lookup = pair_lookup_create(conv->rate, conv->order, conv->table);
+
+    conv->branch_masks = NULL;
+    shift_register_t highbit = 1 << (conv->order - 1);
+    unsigned int all_ones = (1u << conv->rate) - 1;
+    if ((conv->rate == 2 || conv->rate == 3) &&
+        conv->order >= 4 &&
+        conv->table[1] == all_ones &&
+        conv->table[highbit] == all_ones) {
+        shift_register_t highbase = highbit >> 1;
+        conv->branch_masks = malloc(conv->rate * highbase * sizeof(distance_t));
+        if (conv->branch_masks) {
+            for (size_t r = 0; r < conv->rate; r++) {
+                for (shift_register_t base = 0; base < highbase; base++) {
+                    conv->branch_masks[r * highbase + base] =
+                        ((conv->table[2 * base] >> r) & 1) ? (distance_t)0xffff : (distance_t)0;
+                }
+            }
+        }
+    }
 
     conv->soft_measurement = CORRECT_SOFT_LINEAR;
 
